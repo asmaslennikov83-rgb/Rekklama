@@ -3,6 +3,8 @@ import base64
 import hashlib
 import logging
 import uuid
+import math
+from html import escape
 import os
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -37,7 +39,7 @@ DEFAULT_CHECK_INTERVAL = int(os.getenv("DEFAULT_CHECK_INTERVAL", "15"))
 ALLOWED_USER_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "").strip()
 EXCLUDED_CAMPAIGN_IDS_RAW = os.getenv("EXCLUDED_CAMPAIGN_IDS", "23200814").strip()
 MAX_CABINETS = 2
-APP_VERSION = "2026.10.26-r1"
+APP_VERSION = "2026.12.04-r1"
 
 WB_ADVERT_BASE = "https://advert-api.wildberries.ru"
 WB_COMMON_BASE = "https://common-api.wildberries.ru"
@@ -408,42 +410,36 @@ class WBClient:
         data = await self._get(session, f"{WB_ADVERT_BASE}/adv/v1/promotion/count")
         return data or {}
 
-    async def current_campaigns(self, session: aiohttp.ClientSession) -> list[dict]:
-        data = await self._get(
-            session,
-            f"{WB_ADVERT_BASE}/api/advert/v2/adverts",
-            params={"statuses": "4,9,11"},
-        )
-        if isinstance(data, dict):
-            adverts = data.get("adverts")
-            rows = adverts if isinstance(adverts, list) else []
-        elif isinstance(data, list):
-            rows = data
-        else:
-            rows = []
+    async def current_campaigns(self, session):
+        result = []
+        params = {"statuses": "4,9,11", "limit": 50}
+        seen = set()
+        while True:
+            data = await self._get(session, f"{WB_ADVERT_BASE}/api/advert/v3/adverts", params=params)
+            if not isinstance(data, dict) or not isinstance(data.get("adverts"), list):
+                raise RuntimeError("Некорректный ответ списка кампаний v3")
+            for item in data["adverts"]:
+                aid, _, status = parse_campaign(item)
+                if status in CURRENT_CAMPAIGN_STATUSES and not is_archived_campaign(item) and not is_excluded_campaign_id(aid):
+                    result.append(item)
+            cursor = data.get("next", "")
+            if not cursor:
+                return result
+            if cursor in seen:
+                raise RuntimeError("Повтор курсора списка кампаний")
+            seen.add(cursor)
+            params["next"] = cursor
+            await asyncio.sleep(0.25)
 
-        return [
-            item for item in rows
-            if not is_archived_campaign(item)
-            and not is_excluded_campaign_id(item.get("id"))
-        ]
-
-    async def campaigns_by_ids(self, session: aiohttp.ClientSession, ids: list[int]) -> list[dict]:
-        result: list[dict] = []
-        ids = [advert_id for advert_id in ids if not is_excluded_campaign_id(advert_id)]
+    async def campaigns_by_ids(self, session, ids):
+        result = []
+        ids = [i for i in ids if not is_excluded_campaign_id(i)]
         for pos in range(0, len(ids), 50):
-            chunk = ids[pos:pos + 50]
-            data = await self._get(
-                session,
-                f"{WB_ADVERT_BASE}/api/advert/v2/adverts",
-                params={"ids": ",".join(map(str, chunk))},
-            )
-            if isinstance(data, dict):
-                adverts = data.get("adverts")
-                if isinstance(adverts, list): result.extend(adverts)
-            elif isinstance(data, list):
-                result.extend(data)
-            await asyncio.sleep(0.8)
+            data = await self._get(session, f"{WB_ADVERT_BASE}/api/advert/v3/adverts", params={"advertIds": ",".join(map(str, ids[pos:pos+50]))})
+            if not isinstance(data, dict) or not isinstance(data.get("adverts"), list):
+                raise RuntimeError("Некорректный ответ кампаний по ID")
+            result.extend(data["adverts"])
+            await asyncio.sleep(0.25)
         return result
 
     async def _post(
@@ -490,7 +486,7 @@ class WBClient:
                     continue
 
                 if resp.status >= 500:
-                    if attempt < max_retries:
+                    if attempt < max_retries and not url.endswith("/budget/deposit"):
                         await asyncio.sleep(backoff_seconds[min(attempt, len(backoff_seconds)-1)])
                         continue
                     raise RuntimeError(f"WB API: HTTP {resp.status}: {body[:400]}")
@@ -514,6 +510,12 @@ class WBClient:
         advert_id: int,
         amount: int,
     ) -> dict:
+        funds = await self._get(session, f"{WB_ADVERT_BASE}/adv/v1/balance")
+        if not isinstance(funds, dict) or funds.get("net") is None:
+            raise RuntimeError("WB не вернул баланс взаимозачёта (net). Пополнение не отправлено.")
+        available = float(funds["net"])
+        if not math.isfinite(available) or available < amount:
+            raise RuntimeError(f"Недостаточно средств на балансе взаимозачёта: {available:g} ₽; нужно {amount} ₽. Счёт и бонусы не используются.")
         data = await self._post(
             session,
             f"{WB_ADVERT_BASE}/adv/v1/budget/deposit",
@@ -538,32 +540,44 @@ class WBClient:
             chunk = ids[pos:pos + 50]
             data = await self._get(
                 session,
-                f"{WB_ADVERT_BASE}/adv/v3/fullstats",
+                f"{WB_ADVERT_BASE}/api/advert/v4/fullstats",
                 params={
-                    "ids": ",".join(map(str, chunk)),
+                    "advertIds": ",".join(map(str, chunk)),
                     "beginDate": begin_date,
                     "endDate": end_date,
                 },
             )
-            if isinstance(data, list):
-                result.extend(data)
-            elif isinstance(data, dict):
-                rows = data.get("adverts") or data.get("data") or data.get("items") or []
-                if isinstance(rows, list):
-                    result.extend(rows)
+            if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+                raise RuntimeError("Некорректный ответ статистики v4")
+            result.extend(data["rows"])
             if pos + 50 < len(ids):
                 await asyncio.sleep(21)
         return result
 
-    async def budget(self, session: aiohttp.ClientSession, advert_id: int) -> float:
-        data = await self._get(
-            session,
-            f"{WB_ADVERT_BASE}/adv/v1/budget",
-            params={"id": advert_id},
-        )
-        if not isinstance(data, dict):
-            return 0.0
-        return float(data.get("total", 0) or 0)
+    async def budgets(self, session, ids):
+        result, errors = {}, []
+        ids = sorted(set(ids))
+        for pos in range(0, len(ids), 50):
+            chunk = ids[pos:pos+50]
+            try:
+                data = await self._post(session, f"{WB_ADVERT_BASE}/api/advert/v2/budget", json_body={"advertIds": chunk})
+                if not isinstance(data, dict) or not isinstance(data.get("adverts"), list):
+                    raise RuntimeError("Некорректный ответ бюджетов v2")
+                for row in data["adverts"]:
+                    aid = int(row["advertId"])
+                    if aid in chunk and row.get("total") is not None:
+                        value = float(row["total"])
+                        if math.isfinite(value):
+                            result[aid] = value
+                missing = set(chunk) - result.keys()
+                if missing:
+                    errors.append(f"Не получены бюджеты: {len(missing)} кампаний")
+            except Exception as exc:
+                errors.append(str(exc)[:250])
+                logger.exception("Ошибка пакета бюджетов")
+            if pos + 50 < len(ids):
+                await asyncio.sleep(3.2)
+        return result, errors
 
 
 def extract_ids(count_data: dict) -> set[int]:
@@ -604,7 +618,7 @@ def count_active(count_data: dict) -> tuple[int, int]:
 
 
 def is_archived_campaign(item: dict) -> bool:
-    """Дополнительный фильтр архива для WB API V2."""
+    """Дополнительный фильтр архива для WB API V3."""
     status = item.get("status")
     try:
         if status is not None and int(status) in (-1, 7, 8):
@@ -630,10 +644,10 @@ def is_archived_campaign(item: dict) -> bool:
 
 
 def parse_campaign(item: dict) -> tuple[int, str, int | None]:
-    """Разбор ответа GET /api/advert/v2/adverts."""
-    advert_id = item.get("id")
+    """Разбор ответа GET /api/advert/v3/adverts."""
+    advert_id = item.get("advertId", item.get("id"))
     if advert_id is None:
-        raise ValueError("WB API V2: в данных кампании отсутствует поле id")
+        raise ValueError("WB API V3: в данных кампании отсутствует поле id")
 
     settings = item.get("settings") or {}
     raw_name = settings.get("name")
@@ -675,22 +689,6 @@ async def notify(
     await save_event(text.replace("<b>", "").replace("</b>", ""))
 
 
-async def fetch_budget_safe(
-    client: WBClient,
-    session: aiohttp.ClientSession,
-    advert_id: int,
-) -> float | None:
-    if is_excluded_campaign_id(advert_id):
-        return None
-    try:
-        value = await client.budget(session, advert_id)
-        await asyncio.sleep(0.75)  # дополнительный запас по лимитам WB API
-        return value
-    except Exception as exc:
-        logger.warning("Budget error for %s: %s", advert_id, exc)
-        return None
-
-
 async def process_cabinet(bot: Bot, cabinet) -> tuple[int, int]:
     cabinet_id = cabinet["id"]
     cabinet_name = cabinet["seller_name"]
@@ -710,7 +708,7 @@ async def process_cabinet(bot: Bot, cabinet) -> tuple[int, int]:
         parsed: dict[int, tuple[str, int | None]] = {}
         for item in details:
             try:
-                if is_excluded_campaign_id(item.get("id")):
+                if is_excluded_campaign_id(item.get("advertId", item.get("id"))):
                     logger.info(
                         "Кампания исключена вручную из мониторинга: id=%s",
                         item.get("id"),
@@ -759,13 +757,25 @@ async def process_cabinet(bot: Bot, cabinet) -> tuple[int, int]:
             if new_status in (7, 8, -1):
                 title = "⛔ <b>Кампания завершена</b>" if new_status == 7 else ("❌ <b>Кампания отменена</b>" if new_status == 8 else "🗑 <b>Кампания удалена</b>")
                 await notify(bot, f"{title}\nID кампании: <code>{advert_id}</code>\nНазвание: <b>{name}</b>\nКабинет: <b>{cabinet_name}</b>")
-            await db_execute("DELETE FROM campaigns WHERE cabinet_id=? AND advert_id=?", (cabinet_id, advert_id))
+            if new_status in (7, 8, -1):
+                await db_execute("DELETE FROM campaigns WHERE cabinet_id=? AND advert_id=?", (cabinet_id, advert_id))
+
+        budgets, budget_errors = await client.budgets(session, list(parsed))
+        error_key = f"budget_error_{cabinet_id}"
+        had_error = await get_setting(error_key, "0") == "1"
+        if budget_errors:
+            logger.warning("Бюджеты %s: %s", cabinet_name, budget_errors)
+            if not had_error:
+                await notify(bot, f"⚠️ <b>Ошибка получения бюджетов рекламы</b>\nКабинет: {escape(cabinet_name)}\n{escape('; '.join(budget_errors)[:500])}\nУведомления по недоступным бюджетам временно невозможны.")
+                await set_setting(error_key, "1")
+        elif had_error:
+            await notify(bot, f"✅ <b>Получение бюджетов восстановлено</b>\nКабинет: {escape(cabinet_name)}")
+            await set_setting(error_key, "0")
 
         for advert_id, (name, status) in parsed.items():
             old = existing.get(advert_id)
             is_new = old is None
-            need_budget = status == 9 or is_new or (old is not None and old["status"] != status and status == 11)
-            budget = await fetch_budget_safe(client, session, advert_id) if need_budget else (float(old["last_budget"]) if old and old["last_budget"] is not None else None)
+            budget = budgets.get(advert_id)
 
             if is_new:
                 await db_execute("""INSERT INTO campaigns(cabinet_id, advert_id, name, status, last_budget, warning_300_sent) VALUES (?, ?, ?, ?, ?, 0)""", (cabinet_id, advert_id, name, status, budget))
@@ -783,7 +793,7 @@ async def process_cabinet(bot: Bot, cabinet) -> tuple[int, int]:
 
             # Балансовые уведомления: максимум два сообщения за один цикл
             # расходования — один раз при <=300 ₽ и один раз при <=100 ₽.
-            if status == 9 and budget is not None:
+            if budget is not None and (status == 9 or budget > 300):
                 row = await db_fetchone(
                     """
                     SELECT warning_300_sent, warning_100_sent
@@ -892,7 +902,7 @@ async def check_all(
                         bot,
                         "⚠️ <b>Ошибка проверки WB API</b>\n"
                         f"Кабинет: <b>{cabinet['seller_name']}</b>\n"
-                        f"Ошибка: <code>{error[:400]}</code>",
+                        f"Ошибка: <code>{escape(error[:400])}</code>",
                     )
 
         return results
@@ -904,6 +914,11 @@ def _money(value: float) -> str:
 
 
 async def run_spend_comparison(bot: Bot, manual: bool = False) -> None:
+    async with check_lock:
+        await _run_spend_comparison(bot, manual)
+
+
+async def _run_spend_comparison(bot: Bot, manual: bool = False) -> None:
     threshold = float(await get_setting("spend_growth_threshold", "20") or 20)
     now_msk = datetime.now(ZoneInfo("Europe/Moscow"))
     yesterday = now_msk.date() - timedelta(days=1)
@@ -912,6 +927,7 @@ async def run_spend_comparison(bot: Bot, manual: bool = False) -> None:
 
     cabinets = await db_fetchall("SELECT * FROM cabinets ORDER BY id")
     any_alerts = False
+    had_errors = False
 
     for idx, cabinet in enumerate(cabinets):
         if idx > 0:
@@ -928,7 +944,7 @@ async def run_spend_comparison(bot: Bot, manual: bool = False) -> None:
                     except Exception:
                         continue
                     if (
-                        status in CURRENT_CAMPAIGN_STATUSES
+                        status in (9, 11)
                         and not is_excluded_campaign_id(advert_id)
                     ):
                         campaigns[advert_id] = name
@@ -952,49 +968,15 @@ async def run_spend_comparison(bot: Bot, manual: bool = False) -> None:
             }
 
             for row in stats:
-                advert_id = row.get("advertId") or row.get("id")
-                try:
-                    advert_id = int(advert_id)
-                except Exception:
+                advert_id = int(row["advertId"])
+                date_key = str(row["date"])[:10]
+                if advert_id not in campaigns or date_key not in (d_key, y_key):
                     continue
-                if advert_id not in campaigns:
-                    continue
-
-                for day in row.get("days", []) or []:
-                    date_key = str(day.get("date") or "")[:10]
-                    if date_key not in (d_key, y_key):
-                        continue
-
-                    try:
-                        metrics[advert_id][date_key]["spend"] += float(day.get("sum", 0) or 0)
-                    except Exception:
-                        pass
-
-                    # Заказы считаем без двойного учёта: сначала day.orders,
-                    # затем app.orders, а если их нет — суммируем nm.orders.
-                    orders_value = day.get("orders")
-                    if orders_value is not None:
-                        try:
-                            metrics[advert_id][date_key]["orders"] += int(orders_value or 0)
-                        except Exception:
-                            pass
-                    else:
-                        apps = day.get("apps", []) or []
-                        app_orders_present = any(app.get("orders") is not None for app in apps)
-
-                        if app_orders_present:
-                            for app in apps:
-                                try:
-                                    metrics[advert_id][date_key]["orders"] += int(app.get("orders", 0) or 0)
-                                except Exception:
-                                    pass
-                        else:
-                            for app in apps:
-                                for nm in app.get("nms", []) or []:
-                                    try:
-                                        metrics[advert_id][date_key]["orders"] += int(nm.get("orders", 0) or 0)
-                                    except Exception:
-                                        pass
+                kind = row["conversionType"]
+                if kind == "direct":
+                    metrics[advert_id][date_key]["spend"] += float(row["sum"])
+                if kind in ("direct", "multicard", "associated"):
+                    metrics[advert_id][date_key]["orders"] += int(row["orders"])
 
             alerts = []
             for advert_id, name in campaigns.items():
@@ -1050,18 +1032,29 @@ async def run_spend_comparison(bot: Bot, manual: bool = False) -> None:
                     else f"Рост затрат: <b>+{growth:.1f}%</b>",
                 ])
 
-            await notify(bot, "\n".join(lines))
+            header = "\n".join(lines[:4])
+            part = header
+            for block in "\n".join(lines[4:]).split("\n\n"):
+                if not block.strip():
+                    continue
+                if len(part) + len(block) + 2 > 3900:
+                    await notify(bot, part)
+                    part = header
+                part += "\n\n" + block.strip()
+            if part != header:
+                await notify(bot, part)
 
         except Exception as exc:
+            had_errors = True
             logger.exception("Ошибка анализа расходов: %s", cabinet["seller_name"])
             await notify(
                 bot,
                 "⚠️ <b>Ошибка анализа расходов рекламы</b>\n"
                 f"Кабинет: <b>{cabinet['seller_name']}</b>\n"
-                f"Ошибка: <code>{str(exc)[:400]}</code>",
+                f"Ошибка: <code>{escape(str(exc)[:400])}</code>",
             )
 
-    if manual and not any_alerts:
+    if manual and not any_alerts and not had_errors:
         await notify(
             bot,
             "✅ <b>Рост расходов не обнаружен</b>\n"
@@ -1486,7 +1479,11 @@ async def cb_topup_confirm(callback: CallbackQuery):
         except Exception:
             pass
 
-    async with lock:
+    async with lock, check_lock:
+        if loop.time() - recent_topups.get(duplicate_key, -1e20) < TOPUP_DUPLICATE_GUARD_SECONDS:
+            if callback.message:
+                await callback.message.answer("Повторное пополнение заблокировано на 60 секунд.")
+            return
         cabinet = await db_fetchone("SELECT * FROM cabinets WHERE id=?", (cabinet_id,))
         campaign = await db_fetchone(
             "SELECT * FROM campaigns WHERE cabinet_id=? AND advert_id=?",
@@ -1544,7 +1541,7 @@ async def cb_topup_confirm(callback: CallbackQuery):
                     "❌ <b>Не удалось пополнить рекламу</b>\n"
                     f"ID кампании: <code>{advert_id}</code>\n"
                     f"Кабинет: <b>{cabinet['seller_name']}</b>\n"
-                    f"Ошибка: <code>{str(exc)[:400]}</code>"
+                    f"Ошибка: <code>{escape(str(exc)[:400])}</code>"
                 )
 
 
